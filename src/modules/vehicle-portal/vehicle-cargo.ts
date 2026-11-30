@@ -1,5 +1,5 @@
-import mongoose, { mongo } from "mongoose";
-import { Delivery } from "../../models/delivery.model";
+import mongoose, { mongo } from 'mongoose';
+import { Delivery } from '../../models/delivery.model';
 
 interface Scan {
   _id: mongo.ObjectId;
@@ -9,10 +9,10 @@ interface Scan {
   tripId: mongo.ObjectId;
   actionTime: Date;
   syncTime: Date;
-  type: "load" | "unload";
+  type: 'load' | 'unload';
   scanCount: number;
 }
-type Goods = Pick<Scan, "fullCode" | "barcode"> & { quantity: number };
+type Goods = Pick<Scan, 'fullCode' | 'barcode'> & { quantity: number };
 interface State {
   items: Map<string, Goods>;
   count: number;
@@ -25,7 +25,9 @@ async function dataSource() {
   const uri = process.env.VEHICLE_SCAN_MONGO_URI;
   if (!uri) {
     const db = mongoose.connection.db;
-    if (!db) throw new Error("Vehicle data unavailable");
+    if (!db) {
+      throw new Error('Vehicle data unavailable');
+    }
     return { db, client: mongoose.connection.getClient() };
   }
   external ??= new mongo.MongoClient(uri, {
@@ -33,7 +35,7 @@ async function dataSource() {
     serverSelectionTimeoutMS: 5000,
   })
     .connect()
-    .catch((error) => {
+    .catch(error => {
       external = undefined;
       throw error;
     });
@@ -42,17 +44,17 @@ async function dataSource() {
 }
 const recent = new Map<string, State>();
 export const normalizePlate = (value: unknown) =>
-  String(value || "")
+  String(value || '')
     .toUpperCase()
-    .replace(/[\s.-]/g, "");
+    .replace(/[\s.-]/g, '');
 
 function emptyState(): State {
   return {
     items: new Map(),
     count: 0,
     through: null,
-    cycle: "empty",
-    tripId: "empty",
+    cycle: 'empty',
+    tripId: 'empty',
   };
 }
 
@@ -62,14 +64,13 @@ function applyScan(state: State, event: Scan) {
     !event.barcode ||
     !Number.isSafeInteger(event.scanCount) ||
     event.scanCount <= 0 ||
-    !["load", "unload"].includes(event.type)
+    !['load', 'unload'].includes(event.type)
   ) {
-    throw new Error("Invalid shipment scan");
+    throw new Error('Invalid shipment scan');
   }
   const key = JSON.stringify([event.fullCode, event.barcode]);
   const previous = state.items.get(key)?.quantity || 0;
-  const quantity =
-    previous + (event.type === "load" ? event.scanCount : -event.scanCount);
+  const quantity = previous + (event.type === 'load' ? event.scanCount : -event.scanCount);
   if (quantity > 0) {
     if (!state.items.size) {
       state.cycle = String(event._id);
@@ -88,26 +89,20 @@ function applyScan(state: State, event: Scan) {
 }
 
 export async function getCargo(plate: string) {
-  if (!/^[0-9]{2}[A-Z][A-Z0-9]{4,9}$/.test(plate))
-    throw new Error("Invalid vehicle plate");
+  if (!/^[0-9]{2}[A-Z][A-Z0-9]{4,9}$/.test(plate)) {
+    throw new Error('Invalid vehicle plate');
+  }
   // Historic logs contain both formatted and unformatted plates.
-  const pattern = new RegExp(
-    "^\\s*" + plate.split("").join("[\\s.-]*") + "\\s*$",
-    "i",
-  );
+  const pattern = new RegExp('^\\s*' + plate.split('').join('[\\s.-]*') + '\\s*$', 'i');
   const { db, client } = await dataSource();
-  const logs = db.collection<Scan>("shipmentlogs");
+  const logs = db.collection<Scan>('shipmentlogs');
   const session = client.startSession();
 
   try {
     const snapshot = await session.withTransaction(
       async () => {
         const now = new Date();
-        const plates = await logs.distinct(
-          "licensePlate",
-          { licensePlate: pattern },
-          { session },
-        );
+        const plates = await logs.distinct('licensePlate', { licensePlate: pattern }, { session });
         const filter: {
           licensePlate: { $in: string[] };
           actionTime: { $lte: Date; $gt?: Date };
@@ -122,7 +117,7 @@ export async function getCargo(plate: string) {
               ...filter,
               actionTime: { $lte: cached.through },
             },
-            { session },
+            { session }
           );
           if (before === cached.count) {
             state = { ...cached, items: new Map(cached.items) };
@@ -143,35 +138,50 @@ export async function getCargo(plate: string) {
           })
           .sort({ actionTime: 1, syncTime: 1, _id: 1 });
         try {
-          for await (const event of events) applyScan(state, event);
+          for await (const event of events) {
+            applyScan(state, event);
+          }
         } finally {
           await events.close();
         }
         return { state, capturedAt: now.toISOString() };
       },
-      { readConcern: { level: "snapshot" }, readPreference: "primary" },
+      { readConcern: { level: 'snapshot' }, readPreference: 'primary' }
     );
     recent.delete(plate);
     recent.set(plate, snapshot.state);
     const oldest = recent.keys().next().value;
-    if (recent.size > 64 && oldest) recent.delete(oldest);
+    if (recent.size > 64 && oldest) {
+      recent.delete(oldest);
+    }
     const goods = [...snapshot.state.items.values()];
     const deliveries = goods.length
       ? await Delivery.find({
-          fullCode: { $in: goods.map((item) => item.fullCode) },
+          fullCode: { $in: goods.map(item => item.fullCode) },
         })
-          .select("fullCode name")
+          .select('fullCode name createdAt senderName receiverName sender receiver cost')
+          .populate<{ sender: { phone: string } | null }>('sender', 'phone')
+          .populate<{ receiver: { phone: string } | null }>('receiver', 'phone')
           .lean()
       : [];
-    const names = new Map(deliveries.map((item) => [item.fullCode, item.name]));
+    const byCode = new Map(deliveries.map(delivery => [delivery.fullCode, delivery]));
     return {
       cycle: snapshot.state.cycle,
       tripId: snapshot.state.tripId,
       capturedAt: snapshot.capturedAt,
-      items: goods.map((item) => ({
-        ...item,
-        name: names.get(item.fullCode) || "",
-      })),
+      items: goods.map(item => {
+        const delivery = byCode.get(item.fullCode);
+        return {
+          ...item,
+          name: delivery?.name || '',
+          receivedAt: delivery?.createdAt ?? null,
+          senderName: delivery?.senderName ?? null,
+          senderPhone: delivery?.sender?.phone ?? null,
+          receiverName: delivery?.receiverName ?? null,
+          receiverPhone: delivery?.receiver?.phone ?? null,
+          cost: delivery?.cost ?? null,
+        };
+      }),
     };
   } finally {
     await session.endSession();
