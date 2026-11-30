@@ -58,22 +58,24 @@ function utcReport(value: unknown) {
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?$/.test(s)) return NaN;
   return Date.parse(s.endsWith("Z") ? s : s + "Z");
 }
+export async function isRegisteredDriver(phone: string) {
+  const rows = await getRows("/drivers", "GET");
+  return rows.filter((row) => normalizeDriverPhone(row.driverTel) === phone).length === 1;
+}
+
 async function verifyNearby(
   phone: string,
   plate: string,
   location: DriverLocation,
 ) {
-  const [directory, live] = await Promise.all([
-    getRows("/drivers", "GET"),
+  const [registered, live] = await Promise.all([
+    isRegisteredDriver(phone),
     getRows("/realtimeAll", "POST"),
   ]);
-  const drivers = directory.filter(
-    (row) => normalizeDriverPhone(row.driverTel) === phone,
-  );
   const vehicles = live.filter(
     (row) => normalizePlate(row.VehicleNo) === plate,
   );
-  if (drivers.length !== 1 || vehicles.length !== 1) return null;
+  if (!registered || vehicles.length !== 1) return null;
   const vehicle = vehicles[0];
   const age = Date.now() - utcReport(vehicle.OperateDateUTC);
   const locAge = Date.now() - location?.timestamp;
@@ -109,7 +111,7 @@ async function verifyNearby(
       Math.sin(((lon1 - lon2) * rad) / 2) ** 2;
   const distance = 12742000 * Math.asin(Math.min(1, Math.sqrt(h)));
   return distance + accuracy <= radius
-    ? normalizeDriverPhone(drivers[0].driverTel)
+    ? phone
     : null;
 }
 

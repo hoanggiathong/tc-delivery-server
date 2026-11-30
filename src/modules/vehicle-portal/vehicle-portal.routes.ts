@@ -1,5 +1,6 @@
-import { createHash, createHmac, randomBytes, randomInt } from 'node:crypto';
+import { timingSafeEqual, createHash, createHmac, randomBytes, randomInt } from 'node:crypto';
 import QRCode from 'qrcode';
+import { normalizePlate } from './vehicle-cargo';
 import { verifyDevice } from './device-proof';
 import { Request, Response, Router } from 'express';
 import mongoose from 'mongoose';
@@ -9,12 +10,32 @@ import { requireRole } from '@/middlewares/role.middleware';
 import { AuthRequest } from '@/types';
 import { UserRole } from '@/types/user.type';
 import { MobileCustomerSmsService } from '../mobile-customer/mobile-customer-sms.service';
-import { getActiveVehicle, normalizeDriverPhone } from './active-vehicle';
+import { isRegisteredDriver, getActiveVehicle, normalizeDriverPhone } from './active-vehicle';
 
 const driver = Router();
 const admin = Router();
 const portalOrigin = process.env.VEHICLE_PORTAL_ORIGIN || 'https://hangtrenxe.giaphuocexpress.vn';
 const portalHost = new URL(portalOrigin).hostname;
+const localPortal = process.env.NODE_ENV === 'development' && portalHost === 'localhost';
+const fixedOtp = localPortal && process.env.VEHICLE_TEST_OTP_ENABLED === 'true';
+const checkGps = !localPortal || process.env.VEHICLE_GPS_CHECK_ENABLED !== 'false';
+// Keep local OTPs and sessions separate even if the configured database is shared.
+const statePrefix = localPortal ? `vehicle_portal_local_${Number(fixedOtp)}${Number(checkGps)}_` : 'vehicle_portal_';
+function testProfile(phone: string, plate: string) {
+  const key = process.env.VEHICLE_TEST_ACCESS_KEY || '';
+  const mock = process.env.VEHICLE_TEST_OTP_ENABLED === 'true';
+  const gps = process.env.VEHICLE_GPS_CHECK_ENABLED !== 'false';
+  if (!/^[0-9a-f]{64}$/i.test(key) ||
+      phone !== normalizeDriverPhone(process.env.VEHICLE_TEST_PHONE) ||
+      plate !== normalizePlate(process.env.VEHICLE_TEST_PLATE)) return null;
+  const stamp = createHmac('sha256', key).update(JSON.stringify([phone, plate, mock, gps])).digest('hex');
+  return { key, mock, gps, stamp };
+}
+function authorizedProfile(phone: string, plate: string, key: unknown) {
+  const profile = testProfile(phone, plate);
+  if (!profile || typeof key !== 'string' || !/^[0-9a-f]{64}$/i.test(key)) return null;
+  return timingSafeEqual(Buffer.from(profile.key), Buffer.from(key)) ? profile : null;
+}
 const duration = 2 * 60 * 60 * 1000;
 const cookie = '__Host-gpe_vehicle';
 const cookieOptions = {
@@ -33,6 +54,7 @@ const dayVN = () =>
   new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date());
 
 interface DailyAccess {
+  testStamp?: string | null;
   _id: string;
   used: number;
   attempts?: number;
@@ -65,7 +87,7 @@ interface Audit {
   status: number;
   at: Date;
 }
-const counters = () => mongoose.connection.collection<DailyAccess>('vehicle_portal_daily');
+const counters = () => mongoose.connection.collection<DailyAccess>(statePrefix + 'daily');
 const accounts = () => mongoose.connection.collection<DriverAccess>('vehicle_portal_drivers');
 const audit = () => mongoose.connection.collection<Audit>('vehicle_portal_audit');
 
@@ -83,6 +105,7 @@ const gpsInput = z.object({
   timestamp: z.number().int().positive(),
 });
 interface VehicleAccess {
+  testStamp?: string | null;
   _id: string;
   day?: string;
   used?: number;
@@ -96,7 +119,7 @@ interface VehicleAccess {
   visibleAfter?: Date;
 }
 const vehicles = () =>
-  mongoose.connection.collection<VehicleAccess>('vehicle_portal_vehicle_access');
+  mongoose.connection.collection<VehicleAccess>(statePrefix + 'vehicle_access');
 function vehicleLimit(plate: string) {
   const overrides = z
     .record(z.number().int().positive())
@@ -193,6 +216,18 @@ driver.use(async (req, res, next) => {
   }
 });
 
+driver.post('/test-settings', tracked('TEST_SETTINGS', async (req) => {
+  const phone = phoneInput.parse(req.body.phone);
+  const plate = plateInput.parse(req.body.plate);
+  const profile = authorizedProfile(phone, plate, req.body.testKey);
+  if (!profile || req.body.qr !== qrFor(plate)) return result(403, 'Thông tin kiểm thử không hợp lệ.');
+  return { status: 200, body: { checkGps: profile.gps } };
+}));
+
+if (localPortal) driver.post('/local-settings', (_req, res) => {
+  res.json({ checkGps });
+});
+
 driver.post(
   '/otp',
   tracked('OTP_REQUEST', async (req, res, context) => {
@@ -201,22 +236,26 @@ driver.post(
     const plate = plateInput.parse(req.body.plate);
     context.licensePlate = plate;
     if (req.body.qr !== qrFor(plate)) return result(403, 'Vui lòng quét mã QR trong cabin.');
-    const location = gpsInput.parse(req.body.location);
+    const profile = authorizedProfile(phone, plate, req.body.testKey);
+    if (req.body.testKey !== undefined && !profile) return result(403, 'Thông tin kiểm thử không hợp lệ.');
+    const useGps = profile?.gps ?? checkGps;
+    const useFixedOtp = profile?.mock ?? fixedOtp;
+    const location = useGps ? gpsInput.parse(req.body.location) : undefined;
     const device = res.locals.vehicleDevice as string;
     const vehicleState = await vehicles().findOne({ _id: plate });
     if (vehicleState?.day === dayVN() && (vehicleState.used || 0) >= vehicleLimit(plate))
       return result(429, 'Xe đã hết lượt mở phiên hôm nay.');
     const day = dayVN();
     const id = `${phone}_${day}`;
-    const deferred = result(
+    const acknowledgement = result(
       429,
       'Chưa thể cấp mã. Vui lòng kiểm tra quyền truy cập hoặc thử lại sau.'
     );
     const now = new Date();
-    const code = String(randomInt(100000, 1000000));
+    const code = useFixedOtp ? '123456' : String(randomInt(100000, 1000000));
     const digest = otpHash(id, code);
     const template = process.env.VEHICLE_OTP_SMS_TEMPLATE;
-    if (!template?.includes('{code}')) return unavailable();
+    if (!useFixedOtp && !template?.includes('{code}')) return unavailable();
 
     // Reserve the send window before querying the trip system, including for unknown numbers.
     const ipId = `ip_${day}_${hash(req.ip || 'unknown')}`;
@@ -248,8 +287,10 @@ driver.post(
       }
     );
     if (!reserved.modifiedCount || (await accounts().findOne({ _id: phone }))?.blocked) {
-      return deferred;
+      return acknowledgement;
     }
+    if (!useGps && !(await isRegisteredDriver(phone)))
+      return result(403, 'Chưa xác minh được số điện thoại tài xế.');
     const vehicle = await getActiveVehicle(phone, plate, location);
     if (!vehicle) return result(403, 'Chưa xác minh được số điện thoại hoặc vị trí gần xe.');
     await accounts().updateOne(
@@ -261,11 +302,13 @@ driver.post(
       { upsert: true }
     );
 
-    const sms = await new MobileCustomerSmsService().send({
-      phone: vehicle.driverPhone,
-      message: template.replace('{code}', code),
-    });
-    if (!sms.success) return unavailable();
+    if (!useFixedOtp) {
+      const sms = await new MobileCustomerSmsService().send({
+        phone: vehicle.driverPhone,
+        message: template!.replace('{code}', code),
+      });
+      if (!sms.success) return unavailable();
+    }
     await counters().updateOne(
       { _id: id, nextSms: new Date(+now + 90000) },
       {
@@ -273,6 +316,7 @@ driver.post(
           device,
           plate,
           otp: digest,
+          testStamp: profile?.stamp ?? null,
           attempts: 0,
           otpIssuedAt: now,
           otpUntil: new Date(+now + 90000),
@@ -280,7 +324,9 @@ driver.post(
         },
       }
     );
-    return { status: 202, body: { otpIssued: true, message: 'Yêu cầu gửi SMS đã được tiếp nhận. Vui lòng kiểm tra điện thoại.' } };
+    return { status: 202, body: { otpIssued: true, message: useFixedOtp
+      ? 'Đã cấp mã kiểm thử.'
+      : 'Yêu cầu gửi SMS đã được tiếp nhận. Vui lòng kiểm tra điện thoại.' } };
   })
 );
 
@@ -309,6 +355,7 @@ driver.post(
       { $inc: { attempts: 1 } },
       { returnDocument: 'after' }
     );
+    if (daily?.testStamp && daily.testStamp !== testProfile(phone, plate)?.stamp) return refused();
     if (!daily?.otpIssuedAt || daily.otp !== otpHash(id, code)) return refused();
     const vehicle = await getActiveVehicle(phone, plate);
     if (!vehicle || assignmentKey(vehicle) !== daily.otpAssignment) return refused();
@@ -363,6 +410,7 @@ driver.post(
               expiresAt,
               assignment: assignmentKey(vehicle),
               authorizedAt: daily.otpIssuedAt,
+              testStamp: daily.testStamp ?? null,
             },
           },
           { session }
@@ -401,6 +449,7 @@ driver.post(
     });
     const access = await vehicles().findOne(current());
     if (!access?.phone || !access.authorizedAt) return refused();
+    if (access.testStamp && access.testStamp !== testProfile(access.phone, plate)?.stamp) return refused();
     context.phone = access.phone;
     context.licensePlate = plate;
     const permitted = {
