@@ -88,7 +88,7 @@ function applyScan(state: State, event: Scan) {
   state.through = event.actionTime;
 }
 
-export async function getCargo(plate: string) {
+export async function getCargo(plate: string, includeItems = true) {
   if (!/^[0-9]{2}[A-Z][A-Z0-9]{4,9}$/.test(plate)) {
     throw new Error('Invalid vehicle plate');
   }
@@ -153,6 +153,9 @@ export async function getCargo(plate: string) {
     const oldest = recent.keys().next().value;
     if (recent.size > 64 && oldest) {
       recent.delete(oldest);
+    }
+    if (!includeItems) {
+      return { cycle: snapshot.state.cycle, tripId: snapshot.state.tripId, capturedAt: snapshot.capturedAt, items: [] };
     }
     const quantities = new Map<string, number>();
     for (const item of snapshot.state.items.values()) {
