@@ -167,7 +167,7 @@ function tracked(
         error instanceof z.ZodError ? result(400, 'Thông tin nhập chưa hợp lệ.') : unavailable();
     }
     try {
-      if (!res.locals.alreadyAudited)
+      if (event === 'LOGIN' && !res.locals.alreadyAudited)
         await audit().insertOne({
           event,
           ...context,
@@ -554,17 +554,7 @@ admin.get(
     const phone = req.query.phone ? phoneInput.parse(req.query.phone) : undefined;
     const rows = await audit()
       .find({
-        event: {
-          $in: [
-            'OTP_REQUEST',
-            'LOGIN',
-            'VIEW',
-            'LOGOUT',
-            'ACCESS_CHANGE',
-            'ASSIGNMENT_OPEN',
-            'ASSIGNMENT_CLOSE',
-          ],
-        },
+        event: 'LOGIN',
         ...(phone ? { phone } : {}),
       })
       .sort({ at: -1, _id: -1 })
