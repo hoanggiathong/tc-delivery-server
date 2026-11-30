@@ -10,7 +10,7 @@ import { requireRole } from '@/middlewares/role.middleware';
 import { AuthRequest } from '@/types';
 import { UserRole } from '@/types/user.type';
 import { MobileCustomerSmsService } from '../mobile-customer/mobile-customer-sms.service';
-import { isRegisteredDriver, getActiveVehicle, normalizeDriverPhone } from './active-vehicle';
+import { getRegisteredDriver, getActiveVehicle, normalizeDriverPhone } from './active-vehicle';
 
 const driver = Router();
 const admin = Router();
@@ -78,12 +78,14 @@ interface DailyAccess {
   assignment?: string;
 }
 interface DriverAccess {
+  driverName?: string;
   _id: string;
   blocked: boolean;
   revokedAt?: Date;
   seenAt?: Date;
 }
 interface Audit {
+  driverName?: string;
   event: string;
   phone?: string;
   ip?: string;
@@ -152,7 +154,7 @@ const assignmentKey = (vehicle: { assignmentId: string; tripId: string; licenseP
   JSON.stringify([vehicle.assignmentId, vehicle.tripId, vehicle.licensePlate]);
 
 type Result = { status: number; body: object };
-type Context = Pick<Audit, 'phone' | 'tripId' | 'licensePlate'>;
+type Context = Pick<Audit, 'driverName' | 'phone' | 'tripId' | 'licensePlate'>;
 const result = (status: number, message: string): Result => ({
   status,
   body: { message },
@@ -295,15 +297,17 @@ driver.post(
     if (!reserved.modifiedCount || (await accounts().findOne({ _id: phone }))?.blocked) {
       return acknowledgement;
     }
-    if (!useGps && !(await isRegisteredDriver(phone)))
+    const registered = useGps ? null : await getRegisteredDriver(phone);
+    if (!useGps && !registered)
       return result(403, 'Chưa xác minh được số điện thoại tài xế.');
     const vehicle = await getActiveVehicle(phone, plate, location);
     if (!vehicle) return result(403, 'Chưa xác minh được số điện thoại hoặc vị trí gần xe.');
+    const driverName = registered?.driverName || vehicle.driverName;
     await accounts().updateOne(
       { _id: phone },
       {
         $setOnInsert: { blocked: false },
-        $set: { seenAt: now },
+        $set: { seenAt: now, ...(driverName && { driverName }) },
       },
       { upsert: true }
     );
@@ -340,11 +344,13 @@ driver.post(
   '/login',
   tracked('LOGIN', async (req, res, context) => {
     const phone = phoneInput.parse(req.body?.phone);
+    context.phone = phone;
+    const accountName = await accounts().findOne({ _id: phone }, { projection: { driverName: 1 } });
+    if (accountName?.driverName) context.driverName = accountName.driverName;
     const code = z
       .string()
       .regex(/^\d{6}$/)
       .parse(req.body?.code);
-    context.phone = phone;
     const id = `${phone}_${dayVN()}`;
     const now = new Date();
     const device = res.locals.vehicleDevice as string;
