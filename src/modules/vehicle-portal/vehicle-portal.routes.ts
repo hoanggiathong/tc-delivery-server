@@ -36,7 +36,13 @@ function authorizedProfile(phone: string, plate: string, key: unknown) {
   if (!profile || typeof key !== 'string' || !/^[0-9a-f]{64}$/i.test(key)) return null;
   return timingSafeEqual(Buffer.from(profile.key), Buffer.from(key)) ? profile : null;
 }
-const duration = 2 * 60 * 60 * 1000;
+function sessionDurationMs() {
+  const hours = Number(process.env.VEHICLE_SESSION_HOURS);
+  const ms = Math.round(hours * 3600000);
+  return hours >= 1 && Number.isSafeInteger(ms) && Number.isFinite(new Date(Date.now() + ms).getTime())
+    ? ms
+    : 3600000;
+}
 const cookie = '__Host-gpe_vehicle';
 const cookieOptions = {
   httpOnly: true,
@@ -361,7 +367,7 @@ driver.post(
     if (!vehicle || assignmentKey(vehicle) !== daily.otpAssignment) return refused();
     context.tripId = vehicle.tripId;
     const token = randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + duration);
+    const expiresAt = new Date(Date.now() + sessionDurationMs());
     const maximum = vehicleLimit(plate);
     await vehicles().updateOne({ _id: plate }, { $setOnInsert: { used: 0 } }, { upsert: true });
     const session = await mongoose.startSession();
@@ -430,7 +436,7 @@ driver.post(
       await session.endSession();
     }
     res.locals.alreadyAudited = true;
-    res.cookie(cookie, plate + '.' + token, { ...cookieOptions, maxAge: duration });
+    res.cookie(cookie, plate + '.' + token, { ...cookieOptions, expires: expiresAt });
     return { status: 200, body: { expiresAt, remaining } };
   })
 );
@@ -460,7 +466,8 @@ driver.post(
     if (!(await accounts().findOne(permitted))) return refused();
     if (access.visibleAfter && access.visibleAfter > new Date())
       return result(425, 'Đang chuyển phiên sang thiết bị này.');
-    const vehicle = await getActiveVehicle(access.phone, plate);
+    const renewOnly = req.body?.renewOnly === true;
+    const vehicle = await getActiveVehicle(access.phone, plate, undefined, !renewOnly);
     if (!vehicle || assignmentKey(vehicle) !== access.assignment) {
       await vehicles().updateOne(current(), { $unset: { token: '' } });
       return refused();
@@ -483,7 +490,7 @@ driver.post(
         ),
         licensePlate: vehicle.licensePlate,
         capturedAt: vehicle.capturedAt,
-        items: vehicle.items,
+        ...(renewOnly ? {} : { items: vehicle.items }),
       },
     };
   })

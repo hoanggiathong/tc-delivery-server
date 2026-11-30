@@ -119,12 +119,13 @@ export async function getActiveVehicle(
   phone: string,
   plate: string,
   location?: DriverLocation,
+  includeItems = true,
 ) {
   const destination = location
     ? await verifyNearby(phone, plate, location)
     : phone;
   if (!destination) return null;
-  const cargo = await getCargo(plate);
+  const cargo = await getCargo(plate, includeItems);
   return {
     licensePlate: plate,
     driverPhone: destination,
