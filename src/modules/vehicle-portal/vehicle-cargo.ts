@@ -154,34 +154,36 @@ export async function getCargo(plate: string) {
     if (recent.size > 64 && oldest) {
       recent.delete(oldest);
     }
-    const goods = [...snapshot.state.items.values()];
-    const deliveries = goods.length
+    const quantities = new Map<string, number>();
+    for (const item of snapshot.state.items.values()) {
+      quantities.set(item.fullCode, (quantities.get(item.fullCode) ?? 0) + item.quantity);
+    }
+    const deliveries = quantities.size
       ? await Delivery.find({
-          fullCode: { $in: goods.map(item => item.fullCode) },
+          fullCode: { $in: [...quantities.keys()] },
+          isReturn: { $ne: true },
         })
           .select('fullCode name createdAt senderName receiverName sender receiver cost')
           .populate<{ sender: { phone: string } | null }>('sender', 'phone')
           .populate<{ receiver: { phone: string } | null }>('receiver', 'phone')
+          .sort({ createdAt: -1, fullCode: 1 })
           .lean()
       : [];
-    const byCode = new Map(deliveries.map(delivery => [delivery.fullCode, delivery]));
     return {
       cycle: snapshot.state.cycle,
       tripId: snapshot.state.tripId,
       capturedAt: snapshot.capturedAt,
-      items: goods.map(item => {
-        const delivery = byCode.get(item.fullCode);
-        return {
-          ...item,
-          name: delivery?.name || '',
-          receivedAt: delivery?.createdAt ?? null,
-          senderName: delivery?.senderName ?? null,
-          senderPhone: delivery?.sender?.phone ?? null,
-          receiverName: delivery?.receiverName ?? null,
-          receiverPhone: delivery?.receiver?.phone ?? null,
-          cost: delivery?.cost ?? null,
-        };
-      }),
+      items: deliveries.map(delivery => ({
+        fullCode: delivery.fullCode,
+        quantity: quantities.get(delivery.fullCode)!,
+        name: delivery.name || '',
+        receivedAt: delivery.createdAt ?? null,
+        senderName: delivery.senderName ?? null,
+        senderPhone: delivery.sender?.phone ?? null,
+        receiverName: delivery.receiverName ?? null,
+        receiverPhone: delivery.receiver?.phone ?? null,
+        cost: delivery.cost ?? null,
+      })),
     };
   } finally {
     await session.endSession();
