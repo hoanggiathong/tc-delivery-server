@@ -294,6 +294,8 @@ export interface IDeliveryLeanPopulated {
 
 // Frequent customers interfaces
 export interface IFrequentCustomer {
+  id: string;
+  revision: string;
   senderName: string;
   senderPhone: string;
   receiverName: string;

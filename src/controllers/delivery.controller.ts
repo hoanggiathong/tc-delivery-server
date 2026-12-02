@@ -1417,6 +1417,19 @@ export class DeliveryController {
    *                   type: string
    *                   example: "Unauthorized"
    */
+  changeSuggestion = async (req: AuthRequest, res: Response): Promise<void> => {
+    if (!req.user) { res.sendStatus(401); return; }
+    try {
+      const status = await this.deliveryService.changeSuggestion(
+        req.user.userId, req.params.senderIdentifier, req.params.key, req.body.revision, req.body.replacement
+      );
+      res.status(status).json({ success: status === 200 });
+    } catch (error) {
+      Logger.error('Failed to change frequent customer suggestion', { error: String(error) });
+      res.sendStatus(500);
+    }
+  };
+
   getFrequentCustomers = async (req: AuthRequest, res: Response): Promise<void> => {
     try {
       if (!req.user) {
