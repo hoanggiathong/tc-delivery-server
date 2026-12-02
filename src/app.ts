@@ -1,3 +1,4 @@
+import { restrictDispatchScope } from '@/middlewares/vehicle-dispatch.middleware';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -150,7 +151,7 @@ app.use(
 );
 
 // API routes
-app.use('/api', routes);
+app.use('/api', restrictDispatchScope, routes);
 
 // 404 handler
 app.use('*', (req, res) => {

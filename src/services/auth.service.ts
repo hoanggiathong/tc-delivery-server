@@ -1,4 +1,5 @@
 import jwt from 'jsonwebtoken';
+import { dispatchAudience, dispatchSigningKey } from '@/utils/vehicle-dispatch-token';
 import { User } from '@/models/user.model';
 import { Route } from '@/models/route.model';
 import { UserRoute } from '@/models/user-route.model';
@@ -110,7 +111,8 @@ export class AuthService {
        * 2. If selectedRouteId is genuinely missing, preserve the legacy login
        *    initialization behavior to avoid changing existing account onboarding.
        */
-      if (!user.selectedRouteId) {
+      const dispatch = user.role === UserRole.VEHICLE_DISPATCH;
+      if (!dispatch && !user.selectedRouteId) {
         let initialRouteId: Types.ObjectId | null = null;
 
         if (user.role === UserRole.USER) {
@@ -200,7 +202,14 @@ export class AuthService {
         expiresIn,
       };
 
-      const token = jwt.sign(payload, secretKey, signOptions);
+      const token = dispatch
+        ? jwt.sign({ ...payload, deviceId: data.deviceId }, dispatchSigningKey(secretKey), {
+            ...signOptions,
+            algorithm: 'HS256',
+            keyid: dispatchAudience,
+            audience: dispatchAudience,
+          })
+        : jwt.sign(payload, secretKey, signOptions);
 
       // Refresh so FE receives the persisted selection after optional initial-route setup.
       const refreshedUser = await User.findById(user._id);

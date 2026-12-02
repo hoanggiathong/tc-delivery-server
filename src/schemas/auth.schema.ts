@@ -46,7 +46,7 @@ export const registerSchema = z.object({
       .min(1, 'Name must be at least 1 character')
       .max(100, 'Name must not exceed 100 characters')
       .trim(),
-    role: z.nativeEnum(UserRole).optional().default(UserRole.USER),
+    role: z.literal(UserRole.USER).optional().default(UserRole.USER),
   }),
 });
 
