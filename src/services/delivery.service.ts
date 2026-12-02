@@ -1,3 +1,5 @@
+import { createHash } from 'crypto';
+import { FrequentCustomerChange } from '@/models/frequent-customer-change.model';
 import { Delivery } from '@/models/delivery.model';
 import { Route } from '@/models/route.model';
 import { MoneyDelivery, MoneyDeliveryStatus } from '@/models/money-delivery.model';
@@ -36,6 +38,16 @@ import { mergeNotes } from '@/utils/merge-notes';
 import { EditHistoryEntity } from '@/models/edit-history.model';
 import { EditHistoryService } from '@/services/edit-history.service';
 import { MobileCustomerNotificationService } from '@/modules/mobile-customer/mobile-customer-notification.service';
+
+type SuggestionInput = Pick<IFrequentCustomer, 'senderPhone' | 'senderName' | 'receiverPhone' | 'receiverName'> & {
+  toRouteId: string;
+};
+
+function suggestionKey(station: string, row: SuggestionInput) {
+  return createHash('sha256').update(JSON.stringify([
+    station, row.senderPhone, row.senderName, row.receiverPhone, row.receiverName, row.toRouteId,
+  ])).digest('hex');
+}
 
 export class DeliveryService {
   private customerService: CustomerService;
@@ -1157,28 +1169,55 @@ export class DeliveryService {
     senderIdentifier: string,
     userId: string
   ): Promise<IFrequentCustomer[]> {
-    try {
-      // Get user's selected route
-      const userSelectedRouteId = await this.userService.getUserSelectedRouteId(userId);
+    const station = await this.userService.getUserSelectedRouteId(userId);
+    return this.listSuggestions(senderIdentifier, station);
+  }
 
+  async changeSuggestion(userId: string, phone: string, key: string, revision: string, replacement: SuggestionInput | null) {
+    const station = await this.userService.getUserSelectedRouteId(userId);
+    const rows = await this.listSuggestions(phone, station);
+    if (!rows.some(row => row.id === key && row.revision === revision)) return 409;
+    if (replacement) {
+      if (replacement.toRouteId === station || !await Route.exists({
+        _id: replacement.toRouteId, isDeleted: { $ne: true },
+      })) return 400;
+      if (suggestionKey(station, replacement) === key) return 200;
+    }
+    // The deterministic primary key permits only one change to the same revision.
+    const id = createHash('sha256').update(key + ':' + revision).digest('hex');
+    // Keep dependent edits ordered even when requests run within one millisecond.
+    const phones = replacement ? [phone, replacement.senderPhone] : [phone];
+    const latest = await FrequentCustomerChange.findOne({
+      station, $or: [{ oldPhone: { $in: phones } }, { 'replacement.senderPhone': { $in: phones } }],
+    }).sort({ changedAt: -1 }).select('changedAt').lean();
+    const changedAt = new Date(Math.max(Date.now(), (latest?.changedAt.getTime() ?? 0) + 1));
+    try {
+      await FrequentCustomerChange.create({
+        _id: id, station, oldPhone: phone, oldKey: key, changedAt, replacement,
+      });
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) return 409;
+      throw error;
+    }
+    return 200;
+  }
+
+  private async listSuggestions(senderIdentifier: string, userSelectedRouteId: string): Promise<IFrequentCustomer[]> {
+    try {
+      const changes = await FrequentCustomerChange.find({
+        station: userSelectedRouteId,
+        $or: [{ oldPhone: senderIdentifier }, { 'replacement.senderPhone': senderIdentifier }],
+      }).sort({ changedAt: 1, _id: 1 }).lean();
       // Find sender by phone
       const sender = await Customer.findOne({
         phone: senderIdentifier,
       }).lean();
 
-      if (!sender) {
-        Logger.debug('Sender not found for frequent customers', {
-          senderIdentifier,
-          userSelectedRouteId,
-        });
-        return [];
-      }
-
       const pipeline: PipelineStage[] = [
         // Match deliveries from this sender and current selected route
         {
           $match: {
-            sender: sender._id,
+            sender: sender?._id,
             fromRoute: new Types.ObjectId(userSelectedRouteId),
           },
         },
@@ -1251,7 +1290,7 @@ export class DeliveryService {
         },
 
         {
-          $limit: 100,
+          $limit: 100 + changes.length,
         },
 
         {
@@ -1270,15 +1309,35 @@ export class DeliveryService {
         },
       ];
 
-      const results = await Delivery.aggregate(pipeline);
-
-      const frequentCustomers: IFrequentCustomer[] = results.map(result => ({
-        senderName: result.senderName,
-        senderPhone: sender.phone,
-        receiverName: result.receiverName,
-        receiverPhone: result.receiverPhone,
-        toRoute: result.toRoute,
-      }));
+      const results = sender ? await Delivery.aggregate(pipeline) : [];
+      const suggestions = new Map<string, IFrequentCustomer>();
+      // Insert oldest first so a correction can move an existing destination to the top.
+      for (const row of results.reverse()) {
+        const id = suggestionKey(userSelectedRouteId, { ...row, senderPhone: senderIdentifier, toRouteId: row.toRoute.id });
+        suggestions.set(id, {
+          id, revision: 'history', senderName: row.senderName, senderPhone: senderIdentifier,
+          receiverName: row.receiverName, receiverPhone: row.receiverPhone, toRoute: row.toRoute,
+        });
+      }
+      const routeIds = changes.flatMap(change => change.replacement ? [change.replacement.toRouteId] : []);
+      const routes = routeIds.length ? await Route.find({ _id: { $in: routeIds }, isDeleted: { $ne: true } })
+        .select('name code address').lean() : [];
+      const destinations = new Map(routes.map(route => [String(route._id), route] as const));
+      for (const change of changes) {
+        suggestions.delete(change.oldKey);
+        const next = change.replacement;
+        if (!next || next.senderPhone !== senderIdentifier) continue;
+        const route = destinations.get(next.toRouteId);
+        if (!route) continue;
+        const id = suggestionKey(userSelectedRouteId, next);
+        suggestions.delete(id);
+        suggestions.set(id, {
+          id, revision: change._id, senderName: next.senderName, senderPhone: next.senderPhone,
+          receiverName: next.receiverName, receiverPhone: next.receiverPhone,
+          toRoute: { id: next.toRouteId, code: route.code, name: route.name },
+        });
+      }
+      const frequentCustomers = [...suggestions.values()].reverse().slice(0, 100);
 
       Logger.debug('Frequent customers retrieved for delivery', {
         senderIdentifier,

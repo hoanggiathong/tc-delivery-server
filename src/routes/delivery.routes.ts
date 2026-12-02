@@ -14,6 +14,8 @@ import {
   recoveryDeliveryByFullCodeSchema,
   updateDeliverySchema,
 } from '@/schemas/delivery.schema';
+import { z } from 'zod';
+import { requireRole, ROLES } from '@/middlewares/role.middleware';
 import { Router } from 'express';
 
 const router = Router();
@@ -256,6 +258,25 @@ router.get(
   '/frequent-customers/:senderIdentifier',
   validate(frequentCustomersSchema),
   deliveryController.getFrequentCustomers
+);
+
+// A null replacement removes only the suggestion at the user's selected station.
+const phone = z.string().regex(/^\+84\d{9,10}$/);
+router.patch('/frequent-customers/:senderIdentifier/:key',
+  requireRole(ROLES.ALL),
+  validate(z.object({
+    params: z.object({ senderIdentifier: z.string().min(1).max(100), key: z.string().regex(/^[a-f0-9]{64}$/) }),
+    body: z.object({
+      revision: z.string().regex(/^(history|[a-f0-9]{64})$/),
+      replacement: z.object({
+        senderName: z.string().trim().min(1).max(200),
+        receiverName: z.string().trim().min(1).max(200),
+        senderPhone: phone, receiverPhone: phone,
+        toRouteId: z.string().regex(/^[a-f0-9]{24}$/),
+      }).nullable(),
+    }),
+  })),
+  deliveryController.changeSuggestion
 );
 
 // Recovery delivery by fullCode - must come before /:id route
