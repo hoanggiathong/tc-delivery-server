@@ -2,6 +2,7 @@ import mongoose, { Document } from 'mongoose';
 
 // Role enum
 export enum UserRole {
+  VEHICLE_DISPATCH = 'vehicle_dispatch',
   SUPERADMIN = 'superadmin',
   ADMIN = 'admin',
   MANAGER = 'manager',
@@ -14,6 +15,7 @@ export const ROLE_HIERARCHY: Record<UserRole, number> = {
   [UserRole.ADMIN]: 3,
   [UserRole.MANAGER]: 2,
   [UserRole.USER]: 1,
+  [UserRole.VEHICLE_DISPATCH]: 0,
 };
 
 // Fix: Add explicit typing for ROLE_PERMISSIONS
@@ -30,6 +32,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, { canView: UserRole[]; canCreate
     canView: [UserRole.USER],
     canCreate: [],
   },
+  [UserRole.VEHICLE_DISPATCH]: { canView: [], canCreate: [] },
   [UserRole.USER]: {
     canView: [],
     canCreate: [],

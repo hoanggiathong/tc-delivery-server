@@ -5,7 +5,7 @@ import { verifyDevice } from './device-proof';
 import { Request, Response, Router } from 'express';
 import mongoose from 'mongoose';
 import { z } from 'zod';
-import { authenticateToken } from '@/middlewares/auth.middleware';
+import { authenticateVehicleAdmin } from '@/middlewares/vehicle-dispatch.middleware';
 import { requireRole } from '@/middlewares/role.middleware';
 import { AuthRequest } from '@/types';
 import { UserRole } from '@/types/user.type';
@@ -522,7 +522,7 @@ driver.post(
   })
 );
 
-admin.use(authenticateToken, requireRole([UserRole.ADMIN, UserRole.SUPERADMIN]));
+admin.use(authenticateVehicleAdmin, requireRole([UserRole.ADMIN, UserRole.SUPERADMIN, UserRole.VEHICLE_DISPATCH]));
 admin.use((_req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
