@@ -15,6 +15,7 @@ import {
   updateDeliverySchema,
 } from '@/schemas/delivery.schema';
 import { z } from 'zod';
+import { PHONE_NUMBER_PATTERN, VALIDATION_MESSAGES } from '@/utils/validation-patterns';
 import { requireRole, ROLES } from '@/middlewares/role.middleware';
 import { Router } from 'express';
 
@@ -261,7 +262,7 @@ router.get(
 );
 
 // A null replacement removes only the suggestion at the user's selected station.
-const phone = z.string().regex(/^0[35789]\d{8}$/).transform(value => '+84' + value.slice(1));
+const phone = z.string().min(1).regex(PHONE_NUMBER_PATTERN, VALIDATION_MESSAGES.PHONE_NUMBER).trim();
 router.patch('/frequent-customers/:senderIdentifier/:key',
   requireRole(ROLES.ALL),
   validate(z.object({
