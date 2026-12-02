@@ -261,7 +261,7 @@ router.get(
 );
 
 // A null replacement removes only the suggestion at the user's selected station.
-const phone = z.string().regex(/^\+84\d{9,10}$/);
+const phone = z.string().regex(/^0[35789]\d{8}$/).transform(value => '+84' + value.slice(1));
 router.patch('/frequent-customers/:senderIdentifier/:key',
   requireRole(ROLES.ALL),
   validate(z.object({
