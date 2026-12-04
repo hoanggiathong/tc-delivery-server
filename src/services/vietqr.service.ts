@@ -57,6 +57,10 @@ export class VietQrService {
     // VIB
     vib: '970441',
 
+    // Liobank by OCB
+    liobank: '963369',
+    liobankbyocb: '963369',
+
     // OCB
     ocb: '970448',
 
