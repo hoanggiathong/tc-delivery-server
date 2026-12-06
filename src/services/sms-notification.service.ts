@@ -21,6 +21,7 @@ import { getStartOfDayVietnam, getEndOfDayVietnam } from '@/utils/date.utils';
 import { convertPhoneToLocalFormat } from '@/utils/validation-patterns';
 import { UserService } from '@/services/user.service';
 import { MobileCustomerNotificationService } from '@/modules/mobile-customer/mobile-customer-notification.service';
+import { MobileNotification } from '@/modules/mobile-customer/mobile-notification.model';
 import { MobileCustomerAccount } from '@/modules/mobile-customer/mobile-customer-account.model';
 
 function limitTemplateText(value: string, maxLength: number): string {
@@ -417,7 +418,7 @@ export class SMSNotificationService {
      * Phát thêm thông báo app cho cả người gửi và người nhận.
      * `eventKey` của MobileNotification chống gửi trùng khi retry SMS/ZNS.
      */
-    await this.emitArrivedDestinationNotificationSafely(
+    const receiverNotified = await this.emitArrivedDestinationNotificationSafely(
       delivery as unknown as DeliveryArrivalNotificationLean
     );
 
@@ -453,9 +454,7 @@ export class SMSNotificationService {
      * - Người nhận chưa có tài khoản app:
      *   tiếp tục luồng Zalo ZNS -> SMS fallback.
      */
-    const receiverUsesMobileApp = await this.hasActiveMobileAccount(phone);
-
-    if (receiverUsesMobileApp) {
+    if (receiverNotified) {
       Logger.info('Bỏ qua Zalo/SMS vì người nhận đang sử dụng GP Customer', {
         deliveryId,
         fullCode: delivery.fullCode,
@@ -467,8 +466,19 @@ export class SMSNotificationService {
         success: true,
         deliveryId,
         phone,
+        messageType: SMSType.APP,
         errorCode: 'APP_NOTIFICATION_ONLY',
         errorMessage: 'Người nhận sử dụng GP Customer, đã gửi thông báo qua app và bỏ qua Zalo/SMS',
+      };
+    }
+
+    if (await this.hasActiveMobileAccount(phone)) {
+      return {
+        success: false,
+        deliveryId,
+        phone,
+        errorCode: 'APP_NOTIFICATION_NOT_CONFIRMED',
+        errorMessage: 'Chưa ghi nhận thông báo đến trạm trong hộp thư app của người nhận',
       };
     }
 
@@ -515,11 +525,16 @@ export class SMSNotificationService {
     };
 
     // Try Zalo ZNS first
-    const zaloResult = await this.sendZaloZNS({
+    const zaloPayload = this.buildZaloPayload({
       phone,
       templateId: Number(this.zaloTemplateId),
       templateData,
     });
+    const snapshot = {
+      templateData: zaloPayload.data,
+      smsFailoverContent: zaloPayload.sms_failover.msg,
+    };
+    const zaloResult = await this.sendZaloZNS(zaloPayload);
 
     if (zaloResult.success) {
       // Success with Zalo ZNS
@@ -534,6 +549,7 @@ export class SMSNotificationService {
         phone,
         messageType: SMSType.ZALO,
         status: SMSLogStatus.SUCCESS,
+        ...snapshot,
         apiResponse: zaloResult.data,
         userId,
       });
@@ -544,6 +560,18 @@ export class SMSNotificationService {
         messageType: SMSType.ZALO,
       };
     }
+
+    await this.createSMSLog({
+      deliveryId,
+      phone,
+      messageType: SMSType.ZALO,
+      status: SMSLogStatus.FAILED,
+      errorCode: zaloResult.errorCode,
+      errorMessage: zaloResult.errorMessage,
+      ...snapshot,
+      apiResponse: zaloResult.data,
+      userId,
+    });
 
     // If Zalo fails with "not registered", try SMS
     if (zaloResult.errorCode === 'NOT_REGISTERED' || zaloResult.errorCode === 'ZALO_NOT_FOUND') {
@@ -565,6 +593,7 @@ export class SMSNotificationService {
           phone,
           messageType: SMSType.SMS,
           status: SMSLogStatus.SUCCESS,
+          templateData,
           apiResponse: smsResult.data,
           userId,
         });
@@ -583,6 +612,7 @@ export class SMSNotificationService {
         phone,
         messageType: SMSType.SMS,
         status: SMSLogStatus.FAILED,
+        templateData,
         errorCode: smsResult.errorCode,
         errorMessage: smsResult.errorMessage,
         apiResponse: smsResult.data,
@@ -599,16 +629,6 @@ export class SMSNotificationService {
 
     // Zalo failed with other error
     await Delivery.findByIdAndUpdate(deliveryId, { smsStatus: SMSStatus.NOT_SENT });
-    await this.createSMSLog({
-      deliveryId,
-      phone,
-      messageType: SMSType.ZALO,
-      status: SMSLogStatus.FAILED,
-      errorCode: zaloResult.errorCode,
-      errorMessage: zaloResult.errorMessage,
-      apiResponse: zaloResult.data,
-      userId,
-    });
     return {
       success: false,
       deliveryId,
@@ -716,13 +736,13 @@ export class SMSNotificationService {
 
   private async emitArrivedDestinationNotificationSafely(
     delivery: DeliveryArrivalNotificationLean
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (
       !delivery._id ||
       !delivery.fullCode ||
       !this.isArrivedDestinationForMobileNotification(delivery)
     ) {
-      return;
+      return false;
     }
 
     try {
@@ -742,12 +762,45 @@ export class SMSNotificationService {
         duplicate: result.duplicate,
         failed: result.failed,
       });
+      const receiver = await MobileCustomerAccount.findOne({
+        phone: { $in: this.buildMobileAccountPhoneCandidates(delivery.receiver?.phone) },
+        isActive: true,
+      })
+        .select('_id')
+        .lean();
+      if (!receiver) {
+        return false;
+      }
+
+      // A sender-only event is insufficient. The inbox entry also survives push retries.
+      const receipt = await MobileNotification.findOne({
+        eventKey: `delivery:${delivery._id}:ARRIVED_DESTINATION:${receiver._id}`,
+        recipientAccountId: receiver._id,
+      })
+        .select('createdAt')
+        .lean();
+      if (!receipt) {
+        return false;
+      }
+
+      await Delivery.updateOne(
+        { _id: delivery._id, smsStatus: { $ne: SMSStatus.SENT } },
+        {
+          $set: {
+            smsStatus: SMSStatus.SENT,
+            smsType: SMSType.APP,
+            timeToSendSMS: receipt.createdAt,
+          },
+        }
+      );
+      return true;
     } catch (error) {
       Logger.error('Không gửi được thông báo app khi vận đơn đến trạm đích', {
         deliveryId: String(delivery._id),
         fullCode: delivery.fullCode,
         error: error instanceof Error ? error.message : error,
       });
+      return false;
     }
   }
 
@@ -929,22 +982,25 @@ export class SMSNotificationService {
   /**
    * Send Zalo ZNS message via YourSales API
    */
-  private async sendZaloZNS(params: IYourSalesZNSParams): Promise<IYourSalesAPIResponse> {
-    try {
-      // Mask tracking code: first 6 chars and last 2 chars with asterisks
-      const code = params.templateData.ma_van_don;
-      const maskedCode = code.length > 8 ? '******' + code.slice(6, -2) + '**' : code;
+  private buildZaloPayload(params: IYourSalesZNSParams) {
+    const code = params.templateData.ma_van_don;
+    const maskedCode = code.length > 8 ? '******' + code.slice(6, -2) + '**' : code;
+    return {
+      template_id: params.templateId,
+      phone: convertPhoneToLocalFormat(params.phone),
+      data: params.templateData,
+      sms_failover: {
+        brand: 'VT.GiaPhuoc',
+        msg: `VT.GiaPhuoc kinh moi quy khach ${params.templateData.ten_khach_hang} den chi nhanh ${params.templateData.chi_nhanh} nhan buu pham ${maskedCode} tu ${params.templateData.nguoi_gui} voi so tien can thanh toan ${params.templateData.gia}. Giao dich tai quay ${params.templateData.dia_chi}. Chi tiet vui long lien he ${params.templateData.link_cta}.`,
+      },
+    };
+  }
 
-      Logger.info('Sending Zalo ZNS', { phone: params.phone, templateId: params.templateId });
-      Logger.info('Sending data:', {
-        template_id: params.templateId,
-        phone: convertPhoneToLocalFormat(params.phone),
-        data: params.templateData,
-        sms_failover: {
-          brand: 'VT.GiaPhuoc',
-          msg: `VT.GiaPhuoc kinh moi quy khach ${params.templateData.ten_khach_hang} den chi nhanh ${params.templateData.chi_nhanh} nhan buu pham ${maskedCode} tu ${params.templateData.nguoi_gui} voi so tien can thanh toan ${params.templateData.gia}. Giao dich tai quay ${params.templateData.dia_chi}. Chi tiet vui long lien he ${params.templateData.link_cta}.`,
-        },
-      });
+  private async sendZaloZNS(
+    payload: ReturnType<SMSNotificationService['buildZaloPayload']>
+  ): Promise<IYourSalesAPIResponse> {
+    try {
+      Logger.info('Sending Zalo ZNS', { phone: payload.phone, templateId: payload.template_id });
       const response = await fetch(`${this.apiUrl}/public/zns/send`, {
         method: 'POST',
         headers: {
@@ -952,21 +1008,13 @@ export class SMSNotificationService {
           Accept: 'application/json',
           Authorization: `Basic ${this.apiToken}`,
         },
-        body: JSON.stringify({
-          template_id: params.templateId,
-          phone: convertPhoneToLocalFormat(params.phone),
-          data: params.templateData,
-          sms_failover: {
-            brand: 'VT.GiaPhuoc',
-            msg: `VT.GiaPhuoc kinh moi quy khach ${params.templateData.ten_khach_hang} den chi nhanh ${params.templateData.chi_nhanh} nhan buu pham ${maskedCode} tu ${params.templateData.nguoi_gui} voi so tien can thanh toan ${params.templateData.gia}. Giao dich tai quay ${params.templateData.dia_chi}. Chi tiet vui long lien he ${params.templateData.link_cta}.`,
-          },
-        }),
+        body: JSON.stringify(payload),
       });
 
       const data = (await response.json()) as IYourSalesAPIData;
 
       if (response.status === 201 && data.data?.msg_id) {
-        return { success: true, data };
+        return { success: true, data: { ...data, msg_id: data.data.msg_id } };
       }
 
       return {
@@ -1009,7 +1057,7 @@ export class SMSNotificationService {
       const data = (await response.json()) as IYourSalesAPIData;
 
       if (response.status === 201 && data.data?.msg_id) {
-        return { success: true, data };
+        return { success: true, data: { ...data, msg_id: data.data.msg_id } };
       }
 
       return {
@@ -1038,6 +1086,8 @@ export class SMSNotificationService {
     status: SMSLogStatus;
     errorCode?: string;
     errorMessage?: string;
+    templateData?: IYourSalesZNSParams['templateData'];
+    smsFailoverContent?: string;
     apiResponse?: Record<string, unknown>;
     userId: string;
   }): Promise<void> {
@@ -1050,6 +1100,8 @@ export class SMSNotificationService {
         status: data.status,
         errorCode: data.errorCode,
         errorMessage: data.errorMessage,
+        templateData: data.templateData,
+        smsFailoverContent: data.smsFailoverContent,
         apiResponse: data.apiResponse,
         sentAt: data.status === SMSLogStatus.SUCCESS ? new Date() : undefined,
         sentBy: data.userId,
@@ -1070,6 +1122,8 @@ export class SMSNotificationService {
       phone: log.phone,
       messageType: log.messageType,
       templateId: log.templateId,
+      templateData: log.templateData,
+      smsFailoverContent: log.smsFailoverContent,
       status: log.status,
       errorCode: log.errorCode,
       errorMessage: log.errorMessage,

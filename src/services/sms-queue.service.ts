@@ -189,7 +189,7 @@ export class SMSQueueService {
 
     // Step 4: Update deliveries status to WAITING_ZALO_SMS
     await Delivery.updateMany(
-      { _id: { $in: idsToAdd } },
+      { _id: { $in: idsToAdd }, smsStatus: { $ne: SMSStatus.SENT } },
       { $set: { smsStatus: SMSStatus.WAITING_ZALO_SMS } }
     );
 
@@ -272,9 +272,17 @@ export class SMSQueueService {
       });
 
       // Update delivery smsStatus to PHONE_ERROR before deleting queue item
-      await Delivery.findByIdAndUpdate(queueItem.deliveryId, {
-        smsStatus: SMSStatus.PHONE_ERROR,
-      });
+      await Delivery.updateOne(
+        { _id: queueItem.deliveryId, smsStatus: { $ne: SMSStatus.SENT } },
+        {
+          $set: {
+            smsStatus:
+              errorCode === 'APP_NOTIFICATION_NOT_CONFIRMED'
+                ? SMSStatus.NOT_SENT
+                : SMSStatus.PHONE_ERROR,
+          },
+        }
+      );
 
       await SMSQueue.findByIdAndDelete(queueId);
     } else {
@@ -317,7 +325,7 @@ export class SMSQueueService {
           item.userId.toString()
         );
 
-        if (sendResult.success) {
+        if (sendResult.success || sendResult.errorCode === 'ALREADY_SENT') {
           await this.markAsCompleted(item._id.toString());
           successCount++;
           results.push({
