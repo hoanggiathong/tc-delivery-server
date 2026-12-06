@@ -1,4 +1,6 @@
+import { Types } from 'mongoose';
 import { SMSQueue } from '@/models/sms-queue.model';
+import { SMSLog } from '@/models/sms-log.model';
 import { Delivery } from '@/models/delivery.model';
 import {
   SMS_QUEUE_STATUS,
@@ -92,20 +94,22 @@ export class SMSQueueService {
    */
   async addBulkToQueue(
     deliveryIds: string[],
-    userId: string
+    userId: string,
+    retryOnly = false
   ): Promise<{ added: number; skipped: number }> {
     const selectedRouteId = await this.userService.getUserSelectedRouteId(userId);
     // Step 1: Find deliveries with valid smsStatus
     const validStatusDeliveries = await Delivery.find({
       _id: { $in: deliveryIds },
       toRoute: selectedRouteId,
-      $or: [
-        { smsStatus: null },
-        { smsStatus: SMSStatus.NOT_SENT },
-        { smsStatus: SMSStatus.PHONE_ERROR },
-      ],
+      isReturn: { $ne: true },
+      smsStatus: {
+        $in: retryOnly
+          ? [SMSStatus.NOT_SENT, SMSStatus.PHONE_ERROR]
+          : [null, SMSStatus.NOT_SENT, SMSStatus.PHONE_ERROR],
+      },
     })
-      .select('_id quantity downItems toRoute isQuantityChecked')
+      .select('_id quantity downItems toRoute isQuantityChecked updatedAt')
       .populate({
         path: 'toRoute',
         select: 'code name',
@@ -187,23 +191,42 @@ export class SMSQueueService {
       return { added: 0, skipped: deliveryIds.length };
     }
 
-    // Step 4: Update deliveries status to WAITING_ZALO_SMS
-    await Delivery.updateMany(
-      { _id: { $in: idsToAdd }, smsStatus: { $ne: SMSStatus.SENT } },
-      { $set: { smsStatus: SMSStatus.WAITING_ZALO_SMS } }
+    // The delivery ID identifies one outstanding job, even across concurrent requests.
+    const previousLog = retryOnly
+      ? await SMSLog.findOne({ deliveryId: idsToAdd[0] }).sort({ createdAt: -1 }).select('_id')
+      : null;
+    const inserted = await SMSQueue.bulkWrite(
+      idsToAdd.map(id => ({
+        updateOne: {
+          filter: { _id: new Types.ObjectId(id) },
+          update: {
+            $setOnInsert: {
+              deliveryId: new Types.ObjectId(id),
+              userId: new Types.ObjectId(userId),
+              status: SMS_QUEUE_STATUS.PENDING,
+              retryCount: 0,
+            },
+          },
+          upsert: true,
+        },
+      }))
     );
+    const addedIds = Object.values(inserted.upsertedIds);
+    if (addedIds.length > 0) {
+      const insertedIds = new Set(addedIds.map(id => id.toString()));
+      const snapshots = validStatusDeliveries
+        .filter(delivery => insertedIds.has(delivery._id.toString()))
+        .map(delivery => ({ _id: delivery._id, updatedAt: delivery.updatedAt }));
+      await Delivery.updateMany(
+        { $or: snapshots, smsStatus: { $in: [null, SMSStatus.NOT_SENT, SMSStatus.PHONE_ERROR] } },
+        { $set: { smsStatus: SMSStatus.WAITING_ZALO_SMS } }
+      );
+      if (previousLog) {
+        await SMSLog.updateOne({ _id: previousLog._id }, { $inc: { retryCount: 1 } });
+      }
+    }
 
-    // Step 5: Bulk insert into queue
-    const queueItems = idsToAdd.map(deliveryId => ({
-      deliveryId,
-      userId,
-      status: SMS_QUEUE_STATUS.PENDING,
-      retryCount: 0,
-    }));
-
-    await SMSQueue.insertMany(queueItems);
-
-    const added = idsToAdd.length;
+    const added = addedIds.length;
     const skipped = deliveryIds.length - added;
 
     Logger.info('Bulk add to SMS queue completed', {
@@ -311,14 +334,14 @@ export class SMSQueueService {
       };
     }
 
-    const queueIds = batch.map(item => item._id.toString());
-    await this.markAsProcessing(queueIds);
-
     const results: ISMSQueueBatchResult['results'] = [];
     let successCount = 0;
     let failedCount = 0;
 
     for (const item of batch) {
+      if (!(await this.markAsProcessing([item._id.toString()]))) {
+        continue;
+      }
       try {
         const sendResult = await this.smsNotificationService.sendNotification(
           item.deliveryId.toString(),
@@ -362,13 +385,13 @@ export class SMSQueueService {
     }
 
     Logger.info('SMS Queue batch processed', {
-      totalProcessed: batch.length,
+      totalProcessed: results.length,
       successCount,
       failedCount,
     });
 
     return {
-      totalProcessed: batch.length,
+      totalProcessed: results.length,
       successCount,
       failedCount,
       results,

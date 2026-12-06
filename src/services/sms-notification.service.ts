@@ -657,45 +657,6 @@ export class SMSNotificationService {
     };
   }
 
-  /**
-   * Retry failed notification
-   */
-  async retryNotification(deliveryId: string, userId: string): Promise<ISMSSendResult> {
-    const delivery = await Delivery.findById(deliveryId);
-
-    if (!delivery) {
-      return {
-        success: false,
-        deliveryId,
-        phone: '',
-        errorCode: 'DELIVERY_NOT_FOUND',
-        errorMessage: 'Delivery not found',
-      };
-    }
-
-    // Only allow retry for phone error or not sent status
-    if (delivery.smsStatus !== SMSStatus.PHONE_ERROR && delivery.smsStatus !== SMSStatus.NOT_SENT) {
-      return {
-        success: false,
-        deliveryId,
-        phone: '',
-        errorCode: 'CANNOT_RETRY',
-        errorMessage: 'Can only retry for phone error or not sent status',
-      };
-    }
-
-    // Increment retry count in latest log
-    await SMSLog.findOneAndUpdate(
-      { deliveryId },
-      { $inc: { retryCount: 1 } },
-      { sort: { createdAt: -1 } }
-    );
-
-    // Reset status and try again
-    await Delivery.findByIdAndUpdate(deliveryId, { smsStatus: SMSStatus.NOT_SENT });
-    return this.sendNotification(deliveryId, userId);
-  }
-
   private escapeRegex(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
@@ -805,40 +766,6 @@ export class SMSNotificationService {
   }
 
   /**
-   * Hook dùng chung cho luồng quét xuống hàng/đưa vào SMS queue.
-   * Có thể gọi lại nhiều lần vì eventKey sẽ chống tạo notification trùng.
-   */
-  async notifyArrivedDestination(deliveryIds: string[]): Promise<void> {
-    const validIds = [...new Set(deliveryIds)]
-      .map(id => String(id || '').trim())
-      .filter(id => mongoose.isValidObjectId(id));
-
-    if (validIds.length === 0) {
-      return;
-    }
-
-    try {
-      const deliveries = await Delivery.find({
-        _id: { $in: validIds },
-        isReturn: { $ne: true },
-      })
-        .select('_id fullCode quantity downItems isQuantityChecked sender receiver toRoute')
-        .populate('sender', 'phone')
-        .populate('receiver', 'phone')
-        .populate('toRoute', '_id code')
-        .lean<DeliveryArrivalNotificationLean[]>();
-
-      await Promise.all(
-        deliveries.map(delivery => this.emitArrivedDestinationNotificationSafely(delivery))
-      );
-    } catch (error) {
-      Logger.error('Không đồng bộ được thông báo app cho vận đơn đến trạm đích', {
-        deliveryIds: validIds,
-        error: error instanceof Error ? error.message : error,
-      });
-    }
-  }
-  /**
    * Update SMS status manually
    */
   async updateSMSStatus(deliveryId: string, smsStatus: SMSStatus): Promise<boolean> {
@@ -913,10 +840,6 @@ export class SMSNotificationService {
         },
       }
     );
-
-    if (result.modifiedCount > 0) {
-      await this.notifyArrivedDestination(validCheckedIds);
-    }
 
     return result.modifiedCount;
   }
