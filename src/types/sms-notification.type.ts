@@ -95,6 +95,8 @@ export interface ISMSLogResponse {
   phone: string;
   messageType: SMSType;
   templateId: string;
+  templateData?: IYourSalesZNSParams['templateData'];
+  smsFailoverContent?: string;
   status: SMSLogStatus;
   errorCode?: string;
   errorMessage?: string;
@@ -227,6 +229,8 @@ export interface ISMSLogLeanPopulated {
   phone: string;
   messageType: SMSType;
   templateId: string;
+  templateData?: IYourSalesZNSParams['templateData'];
+  smsFailoverContent?: string;
   status: SMSLogStatus;
   errorCode?: string;
   errorMessage?: string;

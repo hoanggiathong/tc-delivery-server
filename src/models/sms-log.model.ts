@@ -1,6 +1,6 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
-import { SMSLogStatus, SMSType } from '@/types/sms-notification.type';
+import { SMSLogStatus, SMSType, type IYourSalesZNSParams } from '@/types/sms-notification.type';
 
 /**
  * SMSLog Model - Track SMS/Zalo ZNS notification history
@@ -10,6 +10,8 @@ export interface ISMSLog extends Document {
   phone: string;
   messageType: SMSType;
   templateId: string;
+  templateData?: IYourSalesZNSParams['templateData'];
+  smsFailoverContent?: string;
   status: SMSLogStatus;
   errorCode?: string;
   errorMessage?: string;
@@ -57,6 +59,8 @@ const smsLogSchema = new Schema<ISMSLog>(
       type: String,
       default: null,
     },
+    templateData: { type: Schema.Types.Mixed },
+    smsFailoverContent: { type: String },
     apiResponse: {
       type: Schema.Types.Mixed,
       default: null,

@@ -192,21 +192,15 @@ export class SMSNotificationController {
         return;
       }
 
-      const result = await this.smsNotificationService.retryNotification(deliveryId, userId);
-
-      if (result.success) {
-        res.status(200).json({
-          success: true,
-          message: 'Notification retried successfully',
-          data: result,
-        });
-      } else {
-        res.status(400).json({
-          success: false,
-          message: result.errorMessage || 'Failed to retry notification',
-          data: result,
-        });
-      }
+      const { added } = await this.smsQueueService.addBulkToQueue([deliveryId], userId, true);
+      const queued = added === 1;
+      res.status(queued ? 200 : 400).json({
+        success: queued,
+        message: queued
+          ? 'Notification queued for retry'
+          : 'Delivery is ineligible or already queued',
+        data: { deliveryId, success: queued, queued },
+      });
     } catch (error) {
       console.error('Retry notification error:', error);
       res.status(500).json({
