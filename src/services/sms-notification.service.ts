@@ -125,57 +125,6 @@ export class SMSNotificationService {
   }
 
   /**
-   * Kiểm tra hàng loạt để loại khách có app khỏi danh sách
-   * chờ gửi Zalo/SMS, tránh query N+1.
-   *
-   * Set trả về giữ nguyên giá trị phone đầu vào để caller
-   * có thể kiểm tra trực tiếp.
-   */
-  private async getPhonesUsingMobileApp(
-    phoneInputs: Array<string | null | undefined>
-  ): Promise<Set<string>> {
-    const uniquePhones = [
-      ...new Set(phoneInputs.map(phone => String(phone || '').trim()).filter(Boolean)),
-    ];
-
-    if (uniquePhones.length === 0) {
-      return new Set<string>();
-    }
-
-    const allCandidates = [
-      ...new Set(uniquePhones.flatMap(phone => this.buildMobileAccountPhoneCandidates(phone))),
-    ];
-
-    if (allCandidates.length === 0) {
-      return new Set<string>();
-    }
-
-    const accounts = await MobileCustomerAccount.find({
-      phone: {
-        $in: allCandidates,
-      },
-      isActive: true,
-    })
-      .select({
-        _id: 0,
-        phone: 1,
-      })
-      .lean<Array<{ phone?: string }>>();
-
-    const activeCandidateSet = new Set(
-      accounts.flatMap(account => this.buildMobileAccountPhoneCandidates(account.phone))
-    );
-
-    return new Set(
-      uniquePhones.filter(phone =>
-        this.buildMobileAccountPhoneCandidates(phone).some(candidate =>
-          activeCandidateSet.has(candidate)
-        )
-      )
-    );
-  }
-
-  /**
    * Get deliveries eligible for SMS notification
    * Condition: isReturn != true AND no homeDelivery (not GTN - giao tận nơi)
    * Optional: filter by date (toDate) - gets results from 7 days before that date up to that date
@@ -196,16 +145,18 @@ export class SMSNotificationService {
       $or: [{ homeDelivery: null }, { homeDelivery: '' }],
     };
 
-    // Always apply 7-day filter (default to today if not provided)
-    const endDate = filters?.toDate || getEndOfDayVietnam(new Date());
-
-    const startDateCalc = new Date(endDate);
-    startDateCalc.setDate(startDateCalc.getDate() - 7); // Subtract 7 days
-    const startDate = getStartOfDayVietnam(startDateCalc); // Set to 00:00:00
-
+    // Validation supplies the selected calendar day as a server-local Date.
+    // Build the MongoDB bounds at midnight in Vietnam, independently of server TZ.
+    const selected = filters?.toDate;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const vietnamOffsetMs = 7 * 60 * 60 * 1000;
+    const day = selected
+      ? Date.UTC(selected.getFullYear(), selected.getMonth(), selected.getDate())
+      : Math.floor((Date.now() + vietnamOffsetMs) / dayMs) * dayMs;
+    const midnightVietnam = day - vietnamOffsetMs;
     query.createdAt = {
-      $gte: startDate,
-      $lte: endDate,
+      $gte: new Date(midnightVietnam - 7 * dayMs),
+      $lt: new Date(midnightVietnam + dayMs),
     };
 
     const deliveries = await Delivery.find(query)
@@ -214,23 +165,8 @@ export class SMSNotificationService {
       .populate('toRoute', '_id code name address phone')
       .lean<IDeliveryForSMSLean[]>();
 
-    /**
-     * Khách nhận có tài khoản GP Customer đang active
-     * sẽ nhận notification trong app và không xuất hiện
-     * trong danh sách gửi Zalo/SMS.
-     */
-    const receiverPhonesUsingApp = await this.getPhonesUsingMobileApp(
-      deliveries.map(delivery => delivery.receiver?.phone)
-    );
-
-    const smsEligibleDeliveries = deliveries.filter(delivery => {
-      const receiverPhone = String(delivery.receiver?.phone || '').trim();
-
-      return !receiverPhonesUsingApp.has(receiverPhone);
-    });
-
     // Get messageTime (latest sentAt) from SMS logs for all deliveries
-    const deliveryIds = smsEligibleDeliveries.map(d => d._id.toString());
+    const deliveryIds = deliveries.map(d => d._id.toString());
     const objectIds = deliveryIds.map(id => new mongoose.Types.ObjectId(id));
     const smsLogs = await SMSLog.aggregate([
       { $match: { deliveryId: { $in: objectIds } } },
@@ -249,7 +185,7 @@ export class SMSNotificationService {
       messageTimeMap.set(log._id.toString(), log.latestSentAt);
     }
 
-    return smsEligibleDeliveries.map(delivery => ({
+    return deliveries.map(delivery => ({
       _id: delivery._id.toString(),
       fullCode: delivery.fullCode,
       receiverName: delivery.receiver?.name || '',
@@ -268,7 +204,7 @@ export class SMSNotificationService {
         phone: delivery.toRoute.phone,
       },
       isReturn: delivery.isReturn,
-      smsStatus: delivery.smsStatus,
+      smsStatus: delivery.smsStatus ?? SMSStatus.NOT_SENT,
       smsType: delivery.smsType,
       messageTime: messageTimeMap.get(delivery._id.toString()),
       createdAt: delivery.createdAt,
@@ -342,8 +278,7 @@ export class SMSNotificationService {
      * Đây là danh sách nghiệp vụ xác nhận số lượng, không phải
      * danh sách quyết định kênh gửi thông báo.
      *
-     * Việc bỏ qua Zalo/SMS được xử lý trong getEligibleDeliveries()
-     * và sendNotification().
+     * sendNotification() chọn kênh gửi khi worker xử lý đơn.
      */
     const deliveryIds = incompleteDeliveries.map(d => d._id.toString());
     const objectIds = deliveryIds.map(id => new mongoose.Types.ObjectId(id));
