@@ -38,6 +38,11 @@ export class VietQrService {
     // Sacombank
     sacombank: '970403',
 
+    // CAKE by VPBank
+    cake: '546034',
+    cakebyvpbank: '546034',
+    nganhangsocakebyvpbank: '546034',
+
     // VPBank
     vpbank: '970432',
 
